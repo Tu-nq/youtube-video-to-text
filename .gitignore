@@ -1,0 +1,30 @@
+# Virtual environment
+.venv/
+venv/
+
+# Downloaded Whisper models & HF cache (multi-GB)
+models/
+
+# Temporary audio & user cookies (never commit cookies!)
+tmp_audio/
+cookies.txt
+
+# Generated transcripts
+output/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# PyInstaller build artifacts (if built later)
+build/
+dist/
+*.spec
+
+# Editor / OS clutter
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

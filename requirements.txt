@@ -1,0 +1,9 @@
+yt-dlp
+faster-whisper
+imageio-ffmpeg
+fastapi
+uvicorn
+
+# Optional CUDA 12 runtime for NVIDIA GPUs (installed automatically by run.bat when needed):
+# nvidia-cublas-cu12
+# nvidia-cudnn-cu12
