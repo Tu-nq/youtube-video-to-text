@@ -9,12 +9,13 @@ stay inside the project directory.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
 import time
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 PROJECT_DIR = Path(__file__).resolve().parent
 MODELS_DIR = PROJECT_DIR / "models"
@@ -61,9 +62,32 @@ from faster_whisper import WhisperModel  # noqa: E402
 def sanitize_filename(name: str, max_len: int = 120) -> str:
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip().strip(".")
     cleaned = re.sub(r"\s+", " ", cleaned)
-    if len(cleaned) > max_len:
+    if max_len > 0 and len(cleaned) > max_len:
         cleaned = cleaned[:max_len].rstrip(" .")
     return cleaned or "video"
+
+
+def parse_extra_kwargs(kv_list: list[str] | None, json_str: str | None) -> dict[str, Any]:
+    """Parse JSON dict and repeatable KEY=VALUE pairs into a kwargs dict."""
+    result: dict[str, Any] = {}
+    if json_str:
+        parsed = json.loads(json_str)
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON options must be an object (e.g. '{\"key\": \"value\"}').")
+        result.update(parsed)
+    for item in kv_list or []:
+        if "=" not in item:
+            raise ValueError(f"Invalid option '{item}': expected KEY=VALUE format.")
+        key, raw_val = item.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise ValueError(f"Invalid option '{item}': empty key.")
+        try:
+            val = json.loads(raw_val)
+        except json.JSONDecodeError:
+            val = raw_val
+        result[key] = val
+    return result
 
 
 def format_timestamp_hms(seconds: float) -> str:
@@ -128,16 +152,25 @@ def resolve_device_and_compute(device: str, compute_type: str | None) -> tuple[s
     return chosen_device, chosen_compute
 
 
-def expand_video_entries(urls: list[str], no_playlist: bool) -> list[dict]:
+def expand_video_entries(
+    urls: list[str],
+    no_playlist: bool,
+    extra_ydl_opts: dict[str, Any] | None = None,
+) -> list[dict]:
     """Expand playlists and collect video metadata without downloading yet."""
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    ydl_opts = {
+    ydl_opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "extract_flat": "in_playlist",
         "noplaylist": no_playlist,
         "ffmpeg_location": ffmpeg_exe,
     }
+    if extra_ydl_opts:
+        # Avoid overriding extract_flat/noplaylist during metadata expansion unless explicit
+        for k, v in extra_ydl_opts.items():
+            if k not in {"format", "outtmpl", "postprocessors"}:
+                ydl_opts[k] = v
     entries: list[dict] = []
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         for url in urls:
@@ -169,36 +202,47 @@ def expand_video_entries(urls: list[str], no_playlist: bool) -> list[dict]:
     return entries
 
 
-def download_audio(video_url: str, video_id: str, audio_dir: Path) -> tuple[Path, str, str]:
-    """Download best audio stream and convert/extract via bundled ffmpeg."""
+def download_audio(
+    video_url: str,
+    video_id: str,
+    audio_dir: Path,
+    audio_format: str = "mp3",
+    audio_quality: str = "128",
+    extra_ydl_opts: dict[str, Any] | None = None,
+) -> tuple[Path, str, str]:
+    """Download best audio stream and optionally convert/extract via bundled ffmpeg."""
     audio_dir.mkdir(parents=True, exist_ok=True)
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    outtmpl = str(audio_dir / f"{sanitize_filename(video_id)}.%(ext)s")
+    safe_id = sanitize_filename(video_id)
+    outtmpl = str(audio_dir / f"{safe_id}.%(ext)s")
 
-    ydl_opts = {
+    ydl_opts: dict[str, Any] = {
         "format": "bestaudio/best",
         "outtmpl": outtmpl,
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
         "ffmpeg_location": ffmpeg_exe,
-        "postprocessors": [
+    }
+    if audio_format != "best":
+        ydl_opts["postprocessors"] = [
             {
                 "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "128",
+                "preferredcodec": audio_format,
+                "preferredquality": audio_quality,
             }
-        ],
-    }
+        ]
+    if extra_ydl_opts:
+        ydl_opts.update(extra_ydl_opts)
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(video_url, download=True)
         vid = info.get("id") or video_id
         title = info.get("title") or vid
 
-    expected = audio_dir / f"{sanitize_filename(video_id)}.mp3"
-    if not expected.is_file():
-        matches = sorted(audio_dir.glob(f"{sanitize_filename(video_id)}.*"))
+    expected = audio_dir / f"{safe_id}.{audio_format}" if audio_format != "best" else None
+    if not expected or not expected.is_file():
+        matches = [p for p in sorted(audio_dir.glob(f"{safe_id}.*")) if not p.name.endswith(".part")]
         if not matches:
             raise FileNotFoundError(f"Downloaded audio file not found: {video_url}")
         expected = matches[0]
@@ -253,15 +297,18 @@ def transcribe_audio(
     language: str | None,
     beam_size: int,
     use_vad: bool,
+    extra_transcribe_opts: dict[str, Any] | None = None,
     cancel_event=None,
     on_progress=None,
 ) -> tuple[list[tuple[float, float, str]], str, float]:
-    segments_gen, info = model.transcribe(
-        str(audio_path),
-        language=language,
-        beam_size=beam_size,
-        vad_filter=use_vad,
-    )
+    transcribe_kwargs: dict[str, Any] = {
+        "language": language,
+        "beam_size": beam_size,
+        "vad_filter": use_vad,
+    }
+    if extra_transcribe_opts:
+        transcribe_kwargs.update(extra_transcribe_opts)
+    segments_gen, info = model.transcribe(str(audio_path), **transcribe_kwargs)
     duration = getattr(info, "duration", 0.0) or 0.0
     segments: list[tuple[float, float, str]] = []
     for seg in segments_gen:
@@ -375,6 +422,114 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Overwrite existing output files (default: skip existing files).",
     )
+    parser.add_argument(
+        "--max-filename-len",
+        type=int,
+        default=120,
+        help="Maximum output filename length before truncation (0 = no limit, default: 120).",
+    )
+
+    yt_group = parser.add_argument_group("yt-dlp options (unrestricted)")
+    yt_group.add_argument(
+        "--cookies",
+        type=Path,
+        default=None,
+        help="Path to Netscape cookies.txt file for yt-dlp.",
+    )
+    yt_group.add_argument(
+        "--cookies-from-browser",
+        default=None,
+        help="Load cookies from browser for yt-dlp (e.g., chrome, firefox, edge).",
+    )
+    yt_group.add_argument(
+        "--audio-format",
+        default="mp3",
+        help="Extracted audio codec (mp3, wav, m4a, opus, flac, or 'best' to skip re-encoding). Default: mp3.",
+    )
+    yt_group.add_argument(
+        "--audio-quality",
+        default="128",
+        help="Audio extraction quality/bitrate for ffmpeg (default: 128).",
+    )
+    yt_group.add_argument(
+        "--ytdlp-opt",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Pass any yt-dlp YoutubeDL option (repeatable, JSON values supported, e.g. --ytdlp-opt proxy=http://...).",
+    )
+    yt_group.add_argument(
+        "--ytdlp-opts",
+        default=None,
+        metavar="JSON",
+        help="Pass a JSON object of yt-dlp YoutubeDL options.",
+    )
+
+    wh_group = parser.add_argument_group("faster-whisper options (unrestricted)")
+    wh_group.add_argument(
+        "--task",
+        choices=["transcribe", "translate"],
+        default="transcribe",
+        help="Whisper task: transcribe in source language or translate to English (default: transcribe).",
+    )
+    wh_group.add_argument(
+        "--initial-prompt",
+        default=None,
+        help="Optional initial prompt / context hint for Whisper.",
+    )
+    wh_group.add_argument(
+        "--temperature",
+        default=None,
+        help="Sampling temperature (single float or comma-separated list, e.g. 0.0 or 0.0,0.2,0.4).",
+    )
+    wh_group.add_argument(
+        "--word-timestamps",
+        action="store_true",
+        help="Enable word-level timestamps in faster-whisper.",
+    )
+    wh_group.add_argument(
+        "--no-condition-on-previous-text",
+        action="store_true",
+        help="Disable conditioning on previous segment text.",
+    )
+    wh_group.add_argument(
+        "--cpu-threads",
+        type=int,
+        default=None,
+        help="Number of CPU threads for CTranslate2 (0 = default).",
+    )
+    wh_group.add_argument(
+        "--num-workers",
+        type=int,
+        default=None,
+        help="Number of parallel workers in WhisperModel.",
+    )
+    wh_group.add_argument(
+        "--model-opt",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Pass any WhisperModel(...) init option (repeatable, JSON values supported).",
+    )
+    wh_group.add_argument(
+        "--model-opts",
+        default=None,
+        metavar="JSON",
+        help="Pass a JSON object of WhisperModel(...) init options.",
+    )
+    wh_group.add_argument(
+        "--whisper-opt",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Pass any model.transcribe(...) option (repeatable, JSON values supported).",
+    )
+    wh_group.add_argument(
+        "--whisper-opts",
+        default=None,
+        metavar="JSON",
+        help="Pass a JSON object of model.transcribe(...) options.",
+    )
     return parser
 
 
@@ -391,8 +546,33 @@ def main(argv: Iterable[str] | None = None) -> int:
     formats = parse_formats(args.format, args.timestamps, args.srt)
     device, compute_type = resolve_device_and_compute(args.device, args.compute_type)
 
+    extra_ydl_opts = parse_extra_kwargs(args.ytdlp_opt, args.ytdlp_opts)
+    if args.cookies is not None:
+        extra_ydl_opts["cookiefile"] = str(args.cookies)
+    if args.cookies_from_browser:
+        extra_ydl_opts["cookiesfrombrowser"] = (args.cookies_from_browser,)
+
+    extra_model_opts = parse_extra_kwargs(args.model_opt, args.model_opts)
+    if args.cpu_threads is not None:
+        extra_model_opts["cpu_threads"] = args.cpu_threads
+    if args.num_workers is not None:
+        extra_model_opts["num_workers"] = args.num_workers
+
+    extra_transcribe_opts = parse_extra_kwargs(args.whisper_opt, args.whisper_opts)
+    if args.task != "transcribe":
+        extra_transcribe_opts.setdefault("task", args.task)
+    if args.initial_prompt is not None:
+        extra_transcribe_opts.setdefault("initial_prompt", args.initial_prompt)
+    if args.temperature is not None:
+        temps = [float(t.strip()) for t in args.temperature.split(",") if t.strip()]
+        extra_transcribe_opts.setdefault("temperature", temps[0] if len(temps) == 1 else temps)
+    if args.word_timestamps:
+        extra_transcribe_opts.setdefault("word_timestamps", True)
+    if args.no_condition_on_previous_text:
+        extra_transcribe_opts.setdefault("condition_on_previous_text", False)
+
     print(f"[Info] Resolving URLs ({len(urls)} input(s))...")
-    entries = expand_video_entries(urls, no_playlist=args.no_playlist)
+    entries = expand_video_entries(urls, no_playlist=args.no_playlist, extra_ydl_opts=extra_ydl_opts)
     if not entries:
         print("Error: No valid videos found.", file=sys.stderr)
         return 1
@@ -405,6 +585,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         device=device,
         compute_type=compute_type,
         download_root=str(MODELS_DIR),
+        **extra_model_opts,
     )
 
     succeeded = 0
@@ -414,7 +595,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         video_url = entry["url"]
         video_id = entry["id"]
         title = entry["title"]
-        base_name = sanitize_filename(f"{title} [{video_id}]")
+        base_name = sanitize_filename(f"{title} [{video_id}]", max_len=args.max_filename_len)
 
         expected_files = []
         if "txt" in formats:
@@ -433,8 +614,15 @@ def main(argv: Iterable[str] | None = None) -> int:
         audio_path: Path | None = None
         t0 = time.perf_counter()
         try:
-            audio_path, actual_id, actual_title = download_audio(video_url, video_id, TMP_AUDIO_DIR)
-            base_name = sanitize_filename(f"{actual_title} [{actual_id}]")
+            audio_path, actual_id, actual_title = download_audio(
+                video_url,
+                video_id,
+                TMP_AUDIO_DIR,
+                audio_format=args.audio_format,
+                audio_quality=args.audio_quality,
+                extra_ydl_opts=extra_ydl_opts,
+            )
+            base_name = sanitize_filename(f"{actual_title} [{actual_id}]", max_len=args.max_filename_len)
             print(f"[{idx}/{len(entries)}] Transcribing: {audio_path.name}")
             segments, detected_lang, lang_prob = transcribe_audio(
                 model=model,
@@ -442,6 +630,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                 language=args.language,
                 beam_size=args.beam_size,
                 use_vad=not args.no_vad,
+                extra_transcribe_opts=extra_transcribe_opts,
             )
             written = write_outputs(segments, args.output_dir, base_name, formats)
             elapsed = time.perf_counter() - t0
